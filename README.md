@@ -56,8 +56,87 @@ python fetch_data.py
 
 `fetch_data.py` 상단 `WATCHLIST` 배열을 수정합니다. 한국 종목은 yfinance 티커에 `.KS`(KOSPI) 또는 `.KQ`(KOSDAQ) 접미사가 필요합니다.
 
-## 다음 단계
+## Next.js 대시보드
 
-- [ ] Next.js 프로젝트 초기화
-- [ ] Supabase 클라이언트 연동
-- [ ] Vercel 배포
+### 로컬 실행
+
+```powershell
+cd C:\jinmo\project\stock-volatility
+npm install
+```
+
+`.env.local` 파일을 **직접** 생성하고 Publishable key를 넣습니다 (`.env.example` 참고):
+
+```
+NEXT_PUBLIC_SUPABASE_URL=https://hybhnqsqdiytqxyfdyra.supabase.co
+NEXT_PUBLIC_SUPABASE_ANON_KEY=your-publishable-key
+```
+
+```powershell
+npm run dev
+```
+
+http://localhost:3000 에서 대시보드 확인
+
+### 화면 구성
+
+- **상단**: `trading_signals` 기반 고점 매도 / 저점 매수 추천 카드
+- **하단**: 연도·종목 필터 + `daily_prices` 일별 지표 테이블 (RSI, 볼린저 밴드, ATR)
+- **상세**: `/stock/[code]` — 60일 캔들·볼린저 밴드·RSI 차트
+
+---
+
+## 🚀 배포 진행 순서
+
+### 1단계 — Supabase
+
+1. [Supabase](https://supabase.com/dashboard) 가입 → 프로젝트 생성 (`stock-volatility`)
+2. **SQL Editor** → [`supabase/schema.sql`](./supabase/schema.sql) 실행
+3. **Settings → API** 에서 아래 값 확인:
+   - **Project URL** → `https://xxxx.supabase.co`
+   - **Publishable key** → Next.js·Vercel용 (읽기)
+   - **Secret key** → Python·GitHub Actions용 (쓰기)
+
+### 2단계 — GitHub
+
+1. 저장소 생성: https://github.com/jinmo78/stock-volatility
+2. 코드 push (`fetch_data.py`, Next.js, `.github/workflows/cron.yml` 등)
+3. **Settings → Secrets and variables → Actions** 등록:
+
+| Secret | 값 | 용도 |
+|--------|-----|------|
+| `SUPABASE_URL` | Project URL | 크론 배치 |
+| `SUPABASE_KEY` | **Secret key** | 크론 배치 (DB upsert) |
+
+4. **Actions** → **Daily Stock Data Fetch** → **Run workflow** 로 첫 수집 테스트
+
+### 3단계 — Vercel
+
+1. [Vercel](https://vercel.com) 로그인 → **Add New Project**
+2. GitHub `jinmo78/stock-volatility` 저장소 **Import**
+3. **Environment Variables** 등록:
+
+| 변수 | 값 | 용도 |
+|------|-----|------|
+| `NEXT_PUBLIC_SUPABASE_URL` | Project URL | 대시보드·차트 읽기 |
+| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | **Publishable key** | 대시보드·차트 읽기 |
+
+4. **Deploy** 클릭 → 배포 완료
+
+배포 URL 예: `https://stock-volatility.vercel.app`
+
+### 배포 후 확인 체크리스트
+
+- [ ] GitHub Actions 워크플로 **success** (데이터 수집)
+- [ ] Supabase **Table Editor**에 `stocks`, `daily_prices`, `trading_signals` 데이터 존재
+- [ ] Vercel 사이트에서 대시보드·종목 상세 차트 정상 표시
+- [ ] 평일 18:00 KST 크론 자동 실행 (또는 Actions에서 수동 실행)
+
+### 키 구분 요약
+
+```
+Publishable key  →  Vercel / .env.local  (NEXT_PUBLIC_*)
+Secret key       →  GitHub Secrets       (SUPABASE_KEY)
+```
+
+> 비밀 키는 코드·커밋·채팅에 올리지 마세요. `.env.local`은 Git에 포함되지 않습니다.

@@ -1,5 +1,6 @@
 """
 장 마감 후 yfinance로 일봉을 수집하고 RSI·볼린저 밴드·ATR을 계산해 Supabase에 upsert합니다.
+동일 지표로 trading_signals(매수/매도/관찰/중립)도 자동 생성합니다.
 
 환경 변수:
   SUPABASE_URL  — Supabase 프로젝트 URL
@@ -12,7 +13,7 @@ import logging
 import os
 import sys
 from datetime import date
-from typing import Any
+from typing import Any, Literal
 
 import pandas as pd
 import yfinance as yf
@@ -69,6 +70,18 @@ RSI_WINDOW = 14
 BB_WINDOW = 20
 BB_STD = 2
 ATR_WINDOW = 14
+
+# trading_signals 생성 임계값
+RSI_OVERSOLD = 30
+RSI_WEAK = 40
+RSI_STRONG = 60
+RSI_OVERBOUGHT = 70
+BB_NEAR_BAND_RATIO = 0.15
+SIGNAL_MIN_STRENGTH = 50
+WATCH_MIN_STRENGTH = 30
+ATR_SPIKE_RATIO = 1.2
+
+SignalType = Literal["buy", "sell", "hold", "watch"]
 
 
 def get_supabase_client() -> Client:
@@ -232,14 +245,172 @@ def upsert_daily_prices(
     )
 
 
+def _is_valid_indicator_row(record: dict[str, Any]) -> bool:
+    required = ("rsi_14", "close_price", "bb_upper", "bb_middle", "bb_lower", "atr_14")
+    return not any(pd.isna(record.get(key)) for key in required)
+
+
+def _bb_position(close: float, lower: float, upper: float) -> float:
+    width = upper - lower
+    if width <= 0:
+        return 0.5
+    return (close - lower) / width
+
+
+def _score_signal(
+    record: dict[str, Any],
+    atr_baseline: float | None,
+) -> dict[str, Any]:
+    rsi = float(record["rsi_14"])
+    close = float(record["close_price"])
+    bb_upper = float(record["bb_upper"])
+    bb_middle = float(record["bb_middle"])
+    bb_lower = float(record["bb_lower"])
+    atr = float(record["atr_14"])
+
+    buy_score = 0.0
+    sell_score = 0.0
+    buy_reasons: list[str] = []
+    sell_reasons: list[str] = []
+
+    if rsi <= RSI_OVERSOLD:
+        buy_score += 40
+        buy_reasons.append(f"RSI {rsi:.1f} 과매도")
+    elif rsi <= RSI_WEAK:
+        buy_score += 15
+        buy_reasons.append(f"RSI {rsi:.1f} 약세 구간")
+    elif rsi >= RSI_OVERBOUGHT:
+        sell_score += 40
+        sell_reasons.append(f"RSI {rsi:.1f} 과매수")
+    elif rsi >= RSI_STRONG:
+        sell_score += 15
+        sell_reasons.append(f"RSI {rsi:.1f} 강세 구간")
+
+    if close <= bb_lower:
+        buy_score += 35
+        buy_reasons.append("볼린저 밴드 하단 이탈")
+    elif close >= bb_upper:
+        sell_score += 35
+        sell_reasons.append("볼린저 밴드 상단 돌파")
+    else:
+        position = _bb_position(close, bb_lower, bb_upper)
+        if position <= BB_NEAR_BAND_RATIO:
+            buy_score += 20
+            buy_reasons.append("밴드 하단 근접")
+        elif position >= 1 - BB_NEAR_BAND_RATIO:
+            sell_score += 20
+            sell_reasons.append("밴드 상단 근접")
+
+    volatility_spike = (
+        atr_baseline is not None
+        and atr_baseline > 0
+        and atr >= atr_baseline * ATR_SPIKE_RATIO
+    )
+
+    if buy_score > sell_score and buy_score >= SIGNAL_MIN_STRENGTH:
+        signal_type: SignalType = "buy"
+        strength = min(buy_score, 100)
+        title = "저점 매수 관심 — 과매도·하단 밴드 신호"
+        description = " · ".join(buy_reasons)
+    elif sell_score > buy_score and sell_score >= SIGNAL_MIN_STRENGTH:
+        signal_type = "sell"
+        strength = min(sell_score, 100)
+        title = "고점 매도 관심 — 과매수·상단 밴드 신호"
+        description = " · ".join(sell_reasons)
+    elif volatility_spike and max(buy_score, sell_score) >= WATCH_MIN_STRENGTH:
+        signal_type = "watch"
+        strength = min(max(buy_score, sell_score) + 10, 100)
+        title = "변동성 확대 — 돌파·이탈 관찰"
+        description = (
+            f"ATR {atr:.2f} (기준 {atr_baseline:.2f} 대비 확대) · "
+            + " · ".join(buy_reasons + sell_reasons)
+        )
+    else:
+        signal_type = "hold"
+        strength = max(min(max(buy_score, sell_score), 60), 10)
+        title = "중립 — 밴드 내 횡보"
+        if buy_reasons or sell_reasons:
+            description = " · ".join(buy_reasons + sell_reasons)
+        else:
+            description = (
+                f"RSI {rsi:.1f}, 종가 {close:.2f} (밴드 중심 {bb_middle:.2f})"
+            )
+
+    return {
+        "signal_type": signal_type,
+        "strength": round(strength, 2),
+        "title": title,
+        "description": description,
+        "rsi_14": round(rsi, 4),
+        "bb_upper": round(bb_upper, 4),
+        "bb_middle": round(bb_middle, 4),
+        "bb_lower": round(bb_lower, 4),
+        "atr_14": round(atr, 4),
+        "close_price": round(close, 4),
+    }
+
+
+def build_trading_signal_rows(
+    stock_id: str, df: pd.DataFrame
+) -> list[dict[str, Any]]:
+    if df.empty:
+        return []
+
+    atr_series = df["atr_14"].dropna()
+    atr_baseline = float(atr_series.mean()) if not atr_series.empty else None
+
+    rows: list[dict[str, Any]] = []
+    for record in df.to_dict(orient="records"):
+        if not _is_valid_indicator_row(record):
+            continue
+
+        signal = _score_signal(record, atr_baseline)
+        price_date = record["price_date"]
+        rows.append(
+            {
+                "stock_id": stock_id,
+                "signal_date": price_date.isoformat()
+                if isinstance(price_date, date)
+                else str(price_date),
+                **signal,
+            }
+        )
+
+    return rows
+
+
+def upsert_trading_signals(
+    client: Client, stock_symbol: str, rows: list[dict[str, Any]]
+) -> None:
+    if not rows:
+        logger.warning("No trading signal rows to upsert for %s", stock_symbol)
+        return
+
+    client.table("trading_signals").upsert(
+        rows,
+        on_conflict="stock_id,signal_date",
+    ).execute()
+    latest = rows[-1]
+    logger.info(
+        "Trading signals upserted for %s: %d row(s), latest %s → %s (%.0f%%)",
+        stock_symbol,
+        len(rows),
+        latest["signal_date"],
+        latest["signal_type"],
+        latest["strength"],
+    )
+
+
 def process_stock(client: Client, stock: dict[str, str]) -> None:
     symbol = stock["symbol"]
     yf_ticker = stock["yf_ticker"]
 
     stock_id = upsert_stock(client, stock)
     df = fetch_price_history(yf_ticker)
-    rows = build_daily_price_rows(stock_id, df)
-    upsert_daily_prices(client, symbol, rows)
+    price_rows = build_daily_price_rows(stock_id, df)
+    upsert_daily_prices(client, symbol, price_rows)
+    signal_rows = build_trading_signal_rows(stock_id, df)
+    upsert_trading_signals(client, symbol, signal_rows)
 
 
 def main() -> None:
