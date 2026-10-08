@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import logging
 import os
+import socket
 import sys
 from datetime import date
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import pandas as pd
 import yfinance as yf
@@ -84,12 +86,30 @@ ATR_SPIKE_RATIO = 1.2
 SignalType = Literal["buy", "sell", "hold", "watch"]
 
 
+def assert_supabase_host_resolves(url: str) -> None:
+    host = urlparse(url.strip()).hostname
+    if not host:
+        logger.error("SUPABASE_URL이 올바른 주소가 아닙니다.")
+        sys.exit(1)
+    try:
+        socket.getaddrinfo(host, 443)
+    except OSError:
+        logger.error(
+            "Supabase 호스트 DNS 조회 실패: %s — "
+            "프로젝트가 일시중지/삭제됐거나 URL이 잘못됐습니다. "
+            "Dashboard에서 Restore 후 GitHub Secrets(SUPABASE_URL)를 확인하세요.",
+            host,
+        )
+        sys.exit(1)
+
+
 def get_supabase_client() -> Client:
     url = os.environ.get("SUPABASE_URL")
     key = os.environ.get("SUPABASE_KEY")
     if not url or not key:
         logger.error("SUPABASE_URL, SUPABASE_KEY 환경 변수가 필요합니다.")
         sys.exit(1)
+    assert_supabase_host_resolves(url)
     return create_client(url, key)
 
 
